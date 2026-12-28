@@ -34,6 +34,8 @@ const catalog = atom<Catalog | null>(null),
   message = atom('')
 const folders = atom(new Map<string, Entry[]>()),
   expanded = atom<string[]>([])
+const main = atom(''),
+  snapshot = atom(false)
 const selected = atom(''),
   preview = atom<string | null>(null)
 let context: Pick<NonNullable<Context>, 'displayName' | 'workspaceId'> | null = null
@@ -43,6 +45,9 @@ let generation = 0,
 
 function reset() {
   generation++
+  set(main, '')
+  set(snapshot, false)
+  set(workspace, '')
   set(folders, new Map())
   set(expanded, [])
   set(query, '')
@@ -61,7 +66,12 @@ function preferred(trees: Workspace[]) {
   )
 }
 function target(path: string) {
-  return { path, project: read(project), id: read(workspace) }
+  return {
+    path,
+    project: read(project),
+    id: read(workspace),
+    ...(read(snapshot) ? { snapshot: read(main) } : {}),
+  }
 }
 async function load(path: string) {
   const version = generation
@@ -76,26 +86,52 @@ async function load(path: string) {
     set(message, 'Couldn’t read this folder. Check access and refresh.')
   }
 }
-function choose(id: string, tree = '') {
+function currentTree() {
+  return read(snapshot) ? '@main' : read(workspace)
+}
+async function choose(id: string, tree = '') {
   reset()
   set(project, id)
-  const trees = treesFor(id)
-  const choice = trees.find((t) => t.id === tree) ?? preferred(trees)
+  const trees = treesFor(id),
+    primary = trees.find((t) => t.primary && t.git)
+  const version = generation
+  if (primary && !trees.some((t) => t.branch === 'main' || t.branch === 'refs/heads/main')) {
+    const result = await plugin
+      .request('files.main', { project: id, id: primary.id })
+      .catch(() => null)
+    if (version !== generation) return
+    set(main, result?.commit ?? '')
+  }
+  const explicit = trees.find((t) => t.id === tree)
+  const useSnapshot = !!read(main) && !explicit
+  const choice = useSnapshot ? primary : (explicit ?? preferred(trees))
+  set(snapshot, useSnapshot)
   set(workspace, choice?.id ?? '')
   if (choice) return load('')
 }
 function follow() {
   const data = read(catalog)
-  const matches = data?.trees.filter((t) => t.id === context?.workspaceId) ?? []
-  const profile = read(profiles).find(
-    (p) => p.name === context?.displayName && data?.projects.some((item) => item.id === p.project),
+  const defaults = data?.defaults ?? []
+  const id = context?.workspaceId
+  const folder = defaults.find((b) => b.folder === id || b.folder.slice(7) === id)
+  const workspaceMatch = data?.trees.find((t) => t.id === id)
+  const names = defaults.filter(
+    (b) => b.displayName === context?.displayName || b.name === context?.displayName,
   )
-  const name = matches.length === 1 ? '' : (profile?.name ?? '')
-  set(bot, name)
+  const named =
+    names.length === 1
+      ? names[0]
+      : read(profiles).find(
+          (p) =>
+            p.name === context?.displayName && data?.projects.some((item) => item.id === p.project),
+        )
+  const profile = folder ?? (workspaceMatch ? undefined : named)
+  set(bot, profile?.name ?? '')
   set(draft, '')
-  return choose(matches.length === 1 ? matches[0].project : (profile?.project ?? ''))
+  return choose(profile?.project ?? workspaceMatch?.project ?? '')
 }
 async function refresh(keep = true) {
+  const previous = currentTree()
   reset()
   const version = generation
   set(catalog, null)
@@ -104,7 +140,7 @@ async function refresh(keep = true) {
     if (version !== generation) return
     set(catalog, data)
     if (keep && data.projects.some((p) => p.id === read(project)))
-      return choose(read(project), read(workspace))
+      return choose(read(project), previous)
     return follow()
   } catch {
     if (version === generation) set(message, 'Couldn’t load projects. Try refreshing.')
@@ -143,7 +179,11 @@ function selectBot(name: string) {
   set(draft, '')
   if (!name) return follow()
   set(bot, name)
-  return choose(read(profiles).find((p) => p.name === name)?.project ?? '')
+  return choose(
+    read(catalog)?.defaults?.find((b) => b.name === name)?.project ??
+      read(profiles).find((p) => p.name === name)?.project ??
+      '',
+  )
 }
 function save(name: string, id: string) {
   update(profiles, (old) => [...old.filter((p) => p.name !== name), { name, project: id }])
@@ -224,13 +264,15 @@ function fileBrowser() {
       {file && (
         <Stack gap="xs">
           <Text size="xs">{file}</Text>
-          <Row gap="xs">
+          <Row gap="xs" wrap>
             <Button size="sm" onPress={() => act(false)}>
               Preview
             </Button>
-            <Button size="sm" onPress={() => act(true)}>
-              Open in editor
-            </Button>
+            {!read(snapshot) && (
+              <Button size="sm" onPress={() => act(true)}>
+                Open in editor
+              </Button>
+            )}
             <IconButton
               icon="close"
               label="Clear selection"
@@ -270,17 +312,29 @@ function fileBrowser() {
 export default function Panel() {
   const data = read(catalog),
     id = read(project),
-    tree = read(workspace),
+    tree = currentTree(),
     name = read(bot),
     adding = name === '+'
-  const bots = read(profiles),
+  const defaults = data?.defaults ?? []
+  const active = defaults.find((b) => b.name === name)
+  const bots = [
+      ...defaults,
+      ...read(profiles).filter((p) => !defaults.some((b) => b.name === p.name)),
+    ],
     choices = treesFor(id)
-  const saved = !!name && !adding && name !== '*'
+  const saved = !!name && !adding && name !== '*' && !active
+  const projects =
+    data?.projects.filter((p) => !active || p.id === active.project || p.id === active.secondary) ??
+    []
   return (
     <Stack gap="sm">
       <Row justify="between">
         <Text muted size="xs">
-          {saved ? 'Saved project' : 'Local files'}
+          {active
+            ? projects.find((p) => p.id === id)?.name
+            : saved
+              ? 'Saved project'
+              : 'Local files'}
         </Text>
         {saved && (
           <IconButton
@@ -293,6 +347,14 @@ export default function Panel() {
             }}
           />
         )}
+        {active && (
+          <IconButton
+            icon="settings"
+            variant="ghost"
+            label="Choose another project"
+            onPress={() => selectBot('*')}
+          />
+        )}
         <IconButton icon="refresh" label="Refresh" variant="ghost" onPress={() => refresh()} />
       </Row>
       {read(message) && <Text>{read(message)}</Text>}
@@ -300,17 +362,33 @@ export default function Panel() {
         !read(message) && <Spinner label="Loading projects" />
       ) : (
         <>
-          <Select
-            label="Bot"
-            value={name || '-'}
-            options={[
-              { value: '-', label: 'Follow workspace' },
-              { value: '*', label: 'Manual project' },
-              ...bots.map((b) => ({ label: b.name, value: b.name })),
-              { value: '+', label: 'Add bot…' },
-            ]}
-            onChange={(v) => selectBot(v === '-' ? '' : v)}
-          />
+          {defaults.length > 0 && (
+            <Row gap="xs" wrap>
+              {defaults.map((b) => (
+                <Button
+                  key={b.folder}
+                  size="sm"
+                  variant={active === b ? 'solid' : 'ghost'}
+                  onPress={() => selectBot(b.name)}
+                >
+                  {b.name}
+                </Button>
+              ))}
+            </Row>
+          )}
+          {!active && (
+            <Select
+              label="Bot"
+              value={name || '-'}
+              options={[
+                { value: '-', label: 'Follow workspace' },
+                { value: '*', label: 'Manual project' },
+                ...bots.map((b) => ({ label: b.name, value: b.name })),
+                { value: '+', label: 'Add bot…' },
+              ]}
+              onChange={(v) => selectBot(v === '-' ? '' : v)}
+            />
+          )}
           {adding && (
             <Input
               label="Bot name"
@@ -319,20 +397,22 @@ export default function Panel() {
               onChange={(v) => set(draft, v)}
             />
           )}
-          <Select
-            label="Project"
-            value={id || '-'}
-            options={[
-              { value: '-', label: 'Choose a project' },
-              ...data.projects.map((p) => ({ label: p.name, value: p.id })),
-            ]}
-            onChange={(v) => {
-              const next = v === '-' ? '' : v
-              if (saved && next) save(name, next)
-              if (!name || (!next && saved)) set(bot, '*')
-              return choose(next)
-            }}
-          />
+          {(!active || active.secondary) && (
+            <Select
+              label="Project"
+              value={id || '-'}
+              options={[
+                ...(!active ? [{ value: '-', label: 'Choose a project' }] : []),
+                ...projects.map((p) => ({ label: p.name, value: p.id })),
+              ]}
+              onChange={(v) => {
+                const next = v === '-' ? '' : v
+                if (saved && next) save(name, next)
+                if (!name || (!next && saved)) set(bot, '*')
+                return choose(next)
+              }}
+            />
+          )}
           {adding && (
             <Button
               disabled={
@@ -361,16 +441,25 @@ export default function Panel() {
                 value={tree || '-'}
                 options={[
                   ...(!tree ? [{ value: '-', label: 'Choose a worktree' }] : []),
+                  ...(read(main) ? [{ value: '@main', label: 'main · Read-only snapshot' }] : []),
                   ...choices.map((t) => ({
                     value: t.id,
                     label:
-                      [t.branch?.replace(/^refs\/heads\//, ''), t.name]
+                      [
+                        t.name,
+                        t.branch?.replace(/^refs\/heads\//, '') || (t.git ? 'Detached HEAD' : ''),
+                      ]
                         .filter((v, i, a) => v && a.indexOf(v) === i)
                         .join(' · ') || 'Folder',
                   })),
                 ]}
                 onChange={(v) => choose(id, v)}
               />
+              {read(snapshot) && (
+                <Text muted size="xs">
+                  Local main · {read(main).slice(0, 8)} · Read only
+                </Text>
+              )}
               {tree && fileBrowser()}
             </>
           )}

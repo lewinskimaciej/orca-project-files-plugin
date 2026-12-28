@@ -12,7 +12,7 @@ const catalog = {
 }
 const bots = [
   { name: 'Writer', project: 'p' },
-  { name: 'Designer', project: 'q' },
+  { name: 'Illustrator', project: 'q' },
 ]
 const context = (displayName: string) => ({
   workspaceId: 'bot-' + displayName,
@@ -49,11 +49,11 @@ test('follows two saved bot names, resets worktrees and opens only on request', 
   assert.deepEqual(opened, [{ project: 'p', id: 'm', path: 'docs/m.md' }])
   await view.select(branch, 'draft')
   assert.equal(view.find({ text: 'Preview' }), null)
-  await view.emit('workspace.changed', { context: context('Designer') })
+  await view.emit('workspace.changed', { context: context('Illustrator') })
   assert.equal(view.valueOf(branch), 'b')
   await view.emit('workspace.changed', { context: context('Writer') })
   assert.equal(view.valueOf(branch), 'm')
-  await view.select({ label: 'Bot' }, 'Designer')
+  await view.select({ label: 'Bot' }, 'Illustrator')
   assert.equal(view.valueOf(branch), 'b')
   assert.deepEqual(view.errors, [])
   await view.unmount()
@@ -125,12 +125,68 @@ test('a late folder response cannot replace the next bot’s tree', async () => 
   })
   const expanding = view.expand(files, 'docs')
   await Promise.resolve()
-  const switching = view.emit('workspace.changed', { context: context('Designer') })
+  const switching = view.emit('workspace.changed', { context: context('Illustrator') })
   await Promise.resolve()
   finish({ entries: [{ name: 'stale.md', dir: false }], more: false })
   await Promise.all([expanding, switching])
   const snapshot = JSON.stringify(view.tree())
   assert(snapshot.includes('b.md'))
   assert(!snapshot.includes('stale.md'))
+  await view.unmount()
+})
+
+test('folder ID takes precedence, a secondary project is temporary, snapshot stays in chat', async () => {
+  const folder = 'folder:11111111-2222-4333-8444-555555555555'
+  const defaults = [
+    { folder, name: 'Writer', displayName: 'Writer', project: 'p', secondary: 'q' },
+    {
+      folder: 'folder:77777777-1111-4333-8444-555555555555',
+      name: 'Artist',
+      displayName: 'Artist',
+      project: 'q',
+    },
+  ]
+  const commit = 'a'.repeat(40)
+  const host = mockHost({
+    results: { 'workspace.readContext': { ...context('Artist'), workspaceId: folder } },
+    requests: {
+      'files.catalog': {
+        ...catalog,
+        defaults,
+        trees: [
+          { ...a, git: true, branch: 'refs/heads/feature/story' },
+          { ...b, branch: 'refs/heads/main', git: true },
+        ],
+      },
+      'files.main': { commit },
+      'files.list': { entries: [{ name: 'readme.md', dir: false }], more: false },
+      'files.preview': (target) => {
+        assert.equal(target.snapshot, commit)
+        return { text: 'Snapshot text' }
+      },
+    },
+  })
+  const view = await mount(panel, { host })
+  assert.equal(view.valueOf(branch), '@main')
+  await view.activateItem(files, 'readme.md')
+  assert(JSON.stringify(view.tree()).includes('Snapshot text'))
+  assert.equal(view.find({ text: 'Open in editor' }), null)
+  await view.select(branch, 'draft')
+  assert(JSON.stringify(view.tree()).includes('Notebook · feature/story'))
+  await view.selectItem(files, 'readme.md')
+  assert(view.find({ text: 'Open in editor' }))
+  await view.select({ label: 'Project' }, 'q')
+  assert.equal(view.valueOf(branch), 'b')
+  await view.press({ text: 'Writer' })
+  assert.equal(view.valueOf(branch), '@main')
+  await view.emit('workspace.changed', { context: null })
+  await view.press({ text: 'Artist' })
+  assert.equal(view.valueOf(branch), 'b')
+  await view.emit('workspace.changed', {
+    context: { ...context('Bot home'), workspaceId: folder.slice(7) },
+  })
+  assert.equal(view.valueOf(branch), '@main')
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
   await view.unmount()
 })

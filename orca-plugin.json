@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "project-files",
   "name": "Project files",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Browse local worktrees and preview project files from the right sidebar.",
   "engines": {
     "orca": ">=1.4.324"

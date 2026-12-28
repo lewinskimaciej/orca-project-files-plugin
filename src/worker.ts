@@ -11,7 +11,9 @@ import {
 } from 'node:fs'
 import { join, normalize } from 'node:path'
 import { homedir } from 'node:os'
-import type { Catalog, Target } from './protocol'
+import { bindings } from './defaults'
+import { localMain, snapshotEntries, snapshotBlob } from './snapshot'
+import type { Catalog, Entry, Target } from './protocol'
 
 // A panel can supply IDs and relative names only. Re-resolve both IDs for every operation.
 function localRoot(path: string) {
@@ -56,6 +58,7 @@ async function inventory(orca: OrcaWorkerApi) {
         project: project.id,
         name: row.name,
         branch: row.branch,
+        git: project.kind === 'git' && row.kind === 'worktree',
         primary: row.path === project.path,
         root: row.path,
       },
@@ -77,14 +80,25 @@ function allowed(name: string) {
 function deny(): never {
   throw new Error('File or workspace unavailable. Refresh and try again.')
 }
-async function resolve(orca: OrcaWorkerApi, target: Target, dir = false) {
+async function rootFor(orca: OrcaWorkerApi, target: Target, dir = false) {
   const parts = target.path === '' && dir ? [] : target.path.split('/')
   if (!parts.every(allowed)) deny()
   const { trees } = await inventory(orca)
   const matches = trees.filter((t) => t.id === target.id && t.project === target.project)
   if (matches.length !== 1) deny()
-  let file = matches[0].root
-  if (realpathSync.native(file) !== file) deny()
+  const { root, primary, git } = matches[0]
+  if (realpathSync.native(root) !== root) deny()
+  if (
+    target.snapshot !== undefined &&
+    (!primary || !git || typeof target.snapshot !== 'string' || target.snapshot !== localMain(root))
+  )
+    deny()
+  return { root, primary: primary && git, parts }
+}
+async function resolve(orca: OrcaWorkerApi, target: Target, dir = false) {
+  if (target.snapshot !== undefined) deny()
+  const { root, parts } = await rootFor(orca, target, dir)
+  let file = root
   for (const part of parts) {
     file = join(file, part)
     if (lstatSync(file).isSymbolicLink()) deny()
@@ -95,17 +109,30 @@ async function resolve(orca: OrcaWorkerApi, target: Target, dir = false) {
     (dir ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1)
   )
     deny()
-  return { file, stat, relative: target.path }
+  return { file, stat }
 }
-function preview({ file, stat, relative }: Awaited<ReturnType<typeof resolve>>) {
-  if (
-    stat.size > 16384 ||
-    !/\.(?:md|txt|css|tsx?|jsx?|py|rs|go|java|swift|cpp|h|html)$/i.test(file) ||
-    /\/\.|(?:config|auth|passwd|login|sensitive|personal|private|finance|bank|customer|patient|cookie|session|api[-_]?key)/i.test(
+const limit = 16384
+function previewable(relative: string) {
+  return (
+    /\.(?:md|txt|css|tsx?|jsx?|py|rs|go|java|swift|cpp|h|html|json|ya?ml|toml|sql|vue|svelte|sh|mjs|cjs)$/i.test(
+      relative,
+    ) &&
+    !/\/\.|config|auth|passwd|login|sensitive|personal|private|finance|bank|customer|patient|cookie|session|api[-_]?key|vault|identity|keychain|wallet|seed|kube|service[-_]?account|encrypted|settings|\.lock/i.test(
       '/' + relative,
     )
   )
-    return null
+}
+function safeText(bytes: Buffer | null) {
+  if (!bytes || bytes.length > limit) return null
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  return /[\x00-\x08\x0b\x0c\x0e-\x1f]|AKIA[0-9A-Z]{16}|DATABASE_URL|BEGIN [A-Z ]*KEY|password|passwd|secret|token|api[-_ ]?key|authorization|bearer|private key|credential|[\w+\/-]{32,}|(?:sk|ghp|xoxb)[_-][\w-]{8,}/i.test(
+    text,
+  )
+    ? null
+    : text
+}
+function preview({ file, stat }: Awaited<ReturnType<typeof resolve>>) {
+  if (stat.size > limit) return null
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const current = fstatSync(fd)
@@ -118,40 +145,58 @@ function preview({ file, stat, relative }: Awaited<ReturnType<typeof resolve>>) 
       deny()
     const bytes = Buffer.alloc(stat.size)
     if (readSync(fd, bytes) !== stat.size) deny()
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-    return /[\x00-\x08\x0b\x0c\x0e-\x1f]|password|passwd|secret|token|api[-_ ]?key|authorization|bearer|private key|credential|[\w+\/-]{32,}|(?:sk|ghp|xoxb)[_-][\w-]{8,}/i.test(
-      text,
-    )
-      ? null
-      : text
+    return safeText(bytes)
   } finally {
     closeSync(fd)
   }
 }
 
+function listing(entries: Entry[]) {
+  entries.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name))
+  return { entries: entries.slice(0, 300), more: entries.length > 300 }
+}
+
 export default function activate(orca: OrcaWorkerApi) {
+  orca.panels.handle('files.main', async ({ id, project }) => {
+    const { root, primary } = await rootFor(orca, { id, project, path: '' }, true)
+    return { commit: primary ? localMain(root) : null }
+  })
   orca.panels.handle('files.catalog', async (): Promise<Catalog> => {
     const { projects, trees, truncated } = await inventory(orca)
     return {
+      defaults: bindings(projects),
       projects: projects.map(({ id, name }) => ({ id, name })),
       trees: trees.map(({ root, ...tree }) => tree),
       truncated,
     }
   })
   orca.panels.handle('files.list', async (target) => {
+    if (target.snapshot !== undefined) {
+      const { root } = await rootFor(orca, target, true)
+      return listing(
+        snapshotEntries(root, target.snapshot, target.path)
+          .filter((e) => allowed(e.name))
+          .map(({ name, dir }) => ({ name, dir })),
+      )
+    }
     const { file, stat } = await resolve(orca, target, true)
     const entries = readdirSync(file, { withFileTypes: true })
       .filter((e) => allowed(e.name) && (e.isDirectory() || e.isFile()))
       .map((e) => ({ name: e.name, dir: e.isDirectory() }))
-      .sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name))
+
     const after = lstatSync(file)
     if (realpathSync.native(file) !== file || after.ino !== stat.ino || after.dev !== stat.dev)
       deny()
-    return { entries: entries.slice(0, 300), more: entries.length > 300 }
+    return listing(entries)
   })
-  orca.panels.handle('files.preview', async (target) => ({
-    text: preview(await resolve(orca, target)),
-  }))
+  orca.panels.handle('files.preview', async (target) => {
+    if (!previewable(target.path)) return { text: null }
+    if (target.snapshot !== undefined) {
+      const { root } = await rootFor(orca, target)
+      return { text: safeText(snapshotBlob(root, target.snapshot, target.path, limit)) }
+    }
+    return { text: preview(await resolve(orca, target)) }
+  })
   orca.panels.handle('files.open', async (target) => {
     await resolve(orca, target)
     return orca.host.call('editor.open', { workspaceId: target.id, path: target.path })
