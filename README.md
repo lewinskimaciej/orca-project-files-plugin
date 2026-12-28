@@ -2,6 +2,8 @@
 
 Open **Project files** in the right sidebar of an Orca bot chat. Click a file to preview it in the sidebar. Use **Open in editor** for an editor tab. The plugin never opens a workspace.
 
+The sidebar follows Orca’s current theme, including custom palettes. Previews follow the editor’s font, zoom, line height, ligatures and wrapping. Changing the theme leaves your selection and scroll position in place.
+
 ## Choose a checkout
 
 The picker shows the current bot’s checkouts and its mapped project roots and main branches. A bot with two projects sees both in one list. Shared projects exclude other bots’ worker checkouts.
@@ -51,5 +53,7 @@ orca plugin test . --json
 orca plugin check . --json
 orca plugin inspect . --json
 ```
+
+Run `node tests/themes.mjs` with Node 22.13+ and Ardia to check light, dark and custom palettes in a temporary blank tab. The test saves sample screenshots under `.orca/shots/` and leaves Orca’s settings alone.
 
 Tests use synthetic bots and disposable files. Orca’s HTML frame uses its theme variables and the Files pane’s row measurements. The private Files widget, custom file icon packs and bundled fonts are unavailable to HTML panels. Orca’s check command validates this plugin but does not render an HTML scenario.

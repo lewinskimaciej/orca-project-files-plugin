@@ -1,3 +1,4 @@
+import type { PluginEvents } from 'orca'
 import type { Entry, View } from './protocol'
 import { markup } from './style'
 
@@ -25,11 +26,50 @@ get('settings').setAttribute('popovertarget', 'preferences')
 const expanded = new Set<string>(),
   pending = new Set<string>()
 
+// The frame receives live theme tokens from Orca. Editor preferences are a separate stream.
+function applyTypography(font: PluginEvents['editor.typography.changed']) {
+  const style = text.style
+  style.setProperty('--editor-family', font.cssFontFamily)
+  style.setProperty('--editor-size', font.fontSize + 'px')
+  style.setProperty('--editor-weight', font.fontWeight)
+  const height = font.lineHeight
+  style.setProperty(
+    '--editor-height',
+    height <= 0 ? 'normal' : height < 4 ? String(height) : height + 'px',
+  )
+  style.setProperty('--editor-ligatures', font.fontLigatures ? 'normal' : 'none')
+  style.setProperty('--editor-wrap', font.wordWrap === 'on' ? 'pre-wrap' : 'pre')
+}
+let editorUpdated = false
+orca.on('editor.typography.changed', (font) => {
+  editorUpdated = true
+  applyTypography(font)
+})
+if (orca.host.has('editor.readTypography')) {
+  void orca.host
+    .call('editor.readTypography')
+    .then((font) => {
+      if (!editorUpdated) applyTypography(font)
+    })
+    .catch(() => {
+      /* The frame's monospace theme token remains available. */
+    })
+}
+
+function status(element: HTMLElement, message: string, state?: 'error' | 'info') {
+  if (state) element.dataset.state = state
+  else delete element.dataset.state
+  element.textContent = message
+}
+function searchVisible(visible: boolean) {
+  filter.hidden = !visible
+  get('search').setAttribute('aria-pressed', String(visible))
+}
 function select(path: string) {
   selection++
   selected = path
   preview.hidden = !path
-  text.textContent = ''
+  status(text, '')
   get('path').textContent = path
   get('path').title = path
   open.hidden = !!view?.target.snapshot
@@ -42,7 +82,7 @@ function clear() {
   pending.clear()
   select('')
   filter.value = ''
-  filter.hidden = true
+  searchVisible(false)
   tree.replaceChildren()
   picker.replaceChildren()
   bot.textContent = ''
@@ -50,7 +90,7 @@ function clear() {
   picker.title = ''
   follow.checked = true
   follow.disabled = true
-  note.textContent = ''
+  status(note, '')
 }
 function icon(name: string) {
   const svg = get<HTMLTemplateElement>('icons').content.querySelector('svg.' + name)!
@@ -79,7 +119,7 @@ function render() {
       const row = document.createElement('button')
       row.className = 'row'
       row.dataset.path = path
-      row.style.paddingLeft = 8 + depth * 8 + 'px'
+      row.style.setProperty('--depth', String(depth))
       row.title = path
       row.setAttribute('role', 'treeitem')
       row.setAttribute('aria-level', String(depth + 1))
@@ -125,7 +165,7 @@ async function toggle(path: string) {
   if (folders.has(path) || pending.has(path)) return
   if (folders.size + pending.size >= 25) {
     expanded.delete(path)
-    note.textContent = 'Collapse folders to load more.'
+    status(note, 'Collapse folders to load more.')
     render()
     return
   }
@@ -135,11 +175,11 @@ async function toggle(path: string) {
     const result = await orca.plugin.request('files.list', { ...view.target, path })
     if (version !== epoch || !expanded.has(path)) return
     folders.set(path, result.entries)
-    if (result.more) note.textContent = 'Showing the first 300 entries.'
+    if (result.more) status(note, 'Showing the first 300 entries.')
   } catch {
     if (version !== epoch) return
     expanded.delete(path)
-    note.textContent = 'Folder unavailable. Refresh to try again.'
+    status(note, 'Folder unavailable. Refresh to try again.', 'error')
   } finally {
     if (version === epoch) {
       pending.delete(path)
@@ -163,10 +203,14 @@ async function show(path: string, editor = false) {
     }
     const result = await orca.plugin.request('files.preview', target)
     if (version === epoch && ticket === selection)
-      text.textContent = result.text === null ? 'Preview unavailable.' : result.text || 'Empty file'
+      status(
+        text,
+        result.text === null ? 'Preview unavailable.' : result.text || 'Empty file',
+        result.text ? undefined : 'info',
+      )
   } catch {
     if (version === epoch && ticket === selection)
-      text.textContent = 'File unavailable. Refresh to try again.'
+      status(text, 'File unavailable. Refresh to try again.', 'error')
   }
 }
 function contains(path: string, dir: boolean) {
@@ -192,7 +236,7 @@ async function refresh(force = false, requested = choice) {
     if (version !== epoch) return
     if (!next) {
       clear()
-      note.textContent = 'Open a bot chat to browse its files.'
+      status(note, 'Open a bot chat to browse its files.')
       return
     }
     const same =
@@ -213,7 +257,7 @@ async function refresh(force = false, requested = choice) {
     choice = explicit ? requested : undefined
     folders = new Map(next.dirs)
     for (const path of expanded) if (!folders.has(path)) expanded.delete(path)
-    note.textContent = next.more ? 'Some entries are hidden.' : ''
+    status(note, next.more ? 'Some entries are hidden.' : '')
     bot.textContent = next.bot
     bot.title = next.bot
     follow.disabled = false
@@ -227,7 +271,7 @@ async function refresh(force = false, requested = choice) {
   } catch {
     if (version !== epoch) return
     clear()
-    note.textContent = 'Couldn’t verify this workspace. Try refreshing.'
+    status(note, 'Couldn’t verify this workspace. Try refreshing.', 'error')
   }
 }
 function focus(context: { workspaceId?: string; displayName: string; branch: string } | null) {
@@ -267,7 +311,7 @@ get('close').onclick = () => {
 }
 open.onclick = () => show(selected, true)
 get('search').onclick = () => {
-  filter.hidden = !filter.hidden
+  searchVisible(!!filter.hidden)
   if (!filter.hidden) filter.focus()
   else {
     filter.value = ''

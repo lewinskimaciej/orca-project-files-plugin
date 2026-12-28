@@ -13,63 +13,177 @@ const paths = {
   open: 'M14 4h6v6M20 4 10 14M10 5H4v15h15v-6',
 }
 function svg(key: keyof typeof paths) {
-  return (
-    '<svg class="' +
-    key +
-    '" viewBox="0 0 24 24" aria-hidden="true"><path d="' +
-    paths[key] +
-    '"/></svg>'
-  )
+  return `<svg class="${key}" viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[key]}"/></svg>`
 }
 function button(id: keyof typeof paths, label: string) {
-  return (
-    '<button id="' +
-    id +
-    '" title="' +
-    label +
-    '" aria-label="' +
-    label +
-    '">' +
-    svg(id) +
-    '</button>'
-  )
+  return `<button id="${id}" title="${label}" aria-label="${label}">${svg(id)}</button>`
 }
 export const markup = `
 <style>
-*{box-sizing:border-box;scrollbar-color:color-mix(in srgb,var(--orca-muted-foreground) 45%,transparent) transparent;scrollbar-width:thin}
-html.dark{color-scheme:dark}
-[hidden],#note:empty{display:none!important}
-body{margin:0;height:100vh;display:flex;flex-direction:column;background:var(--orca-background);color:var(--orca-foreground);font:12px/16px var(--orca-font-sans,system-ui);overflow:hidden}
-button,input,select{font:inherit;color:inherit;background:transparent;border:0;border-radius:4px;min-width:0}
-button,select{cursor:pointer;height:24px;padding:4px}
-button{display:flex;align-items:center;justify-content:center;flex:none;color:var(--orca-muted-foreground)}
-button:hover,select:hover{background:var(--orca-accent);color:var(--orca-foreground)}
-:focus-visible{outline:1px solid var(--orca-ring);outline-offset:-1px}
-svg{width:14px;height:14px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-header,footer{display:flex;align-items:center;padding:4px 6px;gap:2px;flex:none}
-#bot{font-weight:500;max-width:31%;padding-left:2px}
-span,select{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#path{flex:1}
-#worktrees{field-sizing:content;flex:0 1 auto;max-width:100%;text-overflow:ellipsis}
-.actions{display:flex;flex:none;gap:2px;margin-left:auto}
-.actions button{width:24px;height:24px}
-#preferences{position:fixed;inset:30px 6px auto auto;margin:0;padding:5px;border:1px solid var(--orca-border);border-radius:6px;background:var(--orca-popover,var(--orca-background));color:var(--orca-popover-foreground,var(--orca-foreground));box-shadow:0 4px 14px #0002}
-#preferences label{display:flex;gap:6px;align-items:center;padding:5px;border-radius:4px}
-#preferences label:hover{background:var(--orca-accent)}
-#preferences input{padding:0;margin:0;accent-color:var(--orca-primary)}
-@media(max-width:280px){#bot{max-width:24%}.actions{gap:0}#collapse{display:none}}
-option{background:var(--orca-popover);color:var(--orca-popover-foreground)}
-input{padding:4px 6px;margin:0 6px 4px;border:1px solid var(--orca-input)}
-#note,#tree:not(:has(button)){padding:5px 10px;color:var(--orca-muted-foreground)}
-#tree{flex:1;overflow:auto;padding:4px 0 8px}
-.row{height:26px;width:100%;position:relative;isolation:isolate;justify-content:flex-start;gap:4px;color:inherit;padding:4px 12px 4px 8px}
-.row svg{width:12px;height:12px;color:var(--orca-muted-foreground)}
-.row[aria-expanded=true] .arrow{transform:rotate(90deg)}
-.row:hover{background:none}
-.row:hover:before,.row[aria-selected=true]:before{content:'';position:absolute;inset:0 6px;background:var(--orca-accent);border-radius:4px;z-index:-1}
-.row[aria-selected=true]{color:var(--orca-accent-foreground)}
-#preview{max-height:46%;display:flex;flex-direction:column;border-top:1px solid var(--orca-border)}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;margin:0;padding:4px 10px 12px;font:12px/18px var(--orca-font-mono,monospace)}
+/* Orca updates these variables in place, including for custom themes of the same mode.
+   Frame APIs expose colors and radius, but not the Files pane's layout metrics. */
+:root {
+  --corner: min(var(--orca-radius, 4px), 4px);
+  --gap: 4px;
+  --indent: 8px;
+  --action: 24px;
+  --inset: 6px;
+  color-scheme: light;
+  accent-color: var(--orca-primary);
+}
+:root.dark { color-scheme: dark }
+* {
+  box-sizing: border-box;
+  scrollbar-color: color-mix(in srgb, var(--orca-muted-foreground) 60%, transparent) transparent;
+  scrollbar-width: thin;
+}
+::selection { color: var(--orca-primary-foreground); background: var(--orca-primary) }
+[hidden], #note:empty { display: none !important }
+body {
+  margin: 0;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--orca-background);
+  color: var(--orca-foreground);
+  font: 12px/16px var(--orca-font-sans, system-ui);
+}
+button, input, select {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: var(--corner);
+  min-width: 0;
+}
+button, select { cursor: pointer; height: var(--action); padding: var(--gap) }
+button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: var(--action);
+  color: var(--orca-muted-foreground);
+}
+button:not(.row):is(:hover, [aria-pressed=true]), select:hover,
+header:has(+ #preferences:popover-open) #settings,
+#preferences label:has(:enabled):hover {
+  background: var(--orca-accent);
+  color: var(--orca-accent-foreground);
+}
+:focus-visible { outline: 2px solid var(--orca-ring); outline-offset: -2px }
+svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+header, footer {
+  display: flex;
+  align-items: center;
+  padding: var(--gap) var(--inset);
+  gap: 2px;
+  flex: none;
+}
+#bot { font-weight: 500; max-width: 31%; padding-left: 2px }
+span, select { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+#path { flex: 1 }
+#worktrees { field-sizing: content; flex: 0 1 auto; max-width: 100% }
+.actions { display: flex; flex: none; gap: 2px; margin-left: auto }
+@media (max-width: 280px) {
+  #bot { max-width: 24% }
+  .actions { gap: 0 }
+  #collapse { display: none }
+}
+#preferences, option {
+  background: var(--orca-popover);
+  color: var(--orca-popover-foreground);
+}
+#preferences {
+  position: fixed;
+  inset: calc(var(--action) + var(--inset)) var(--inset) auto auto;
+  margin: 0;
+  padding: var(--gap);
+  border: 1px solid var(--orca-border);
+  border-radius: var(--orca-radius);
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--orca-foreground) 12%, transparent);
+}
+#preferences label {
+  display: flex;
+  gap: var(--inset);
+  align-items: center;
+  padding: var(--inset);
+  border-radius: var(--corner);
+}
+#preferences input { margin: 0; outline-offset: 1px }
+#preferences label:has(:disabled) { color: var(--orca-muted-foreground) }
+#filter {
+  padding: var(--gap) var(--inset);
+  margin: 0 var(--inset) var(--gap);
+  border: 1px solid var(--orca-input);
+  caret-color: var(--orca-foreground);
+}
+#filter::placeholder { color: var(--orca-muted-foreground); opacity: 1 }
+#note, #tree:not(:has(button)) { padding: 5px 10px; color: var(--orca-muted-foreground) }
+#tree { flex: 1; overflow: auto; padding: var(--gap) 0 var(--indent) }
+.row {
+  height: 26px;
+  width: 100%;
+  position: relative;
+  isolation: isolate;
+  justify-content: flex-start;
+  gap: var(--gap);
+  color: inherit;
+  padding: var(--gap) 12px var(--gap) calc((1 + var(--depth)) * var(--indent));
+}
+.row svg { width: 12px; height: 12px; color: var(--orca-muted-foreground) }
+.row[aria-expanded=true] .arrow { transform: rotate(90deg) }
+.row:is(:hover, [aria-selected=true]) { color: var(--orca-accent-foreground) }
+.row:is(:hover, [aria-selected=true]) svg { color: inherit }
+.row::before {
+  content: '';
+  position: absolute;
+  inset: 0 var(--inset);
+  border-radius: var(--corner);
+  z-index: -1;
+}
+.row:is(:hover, [aria-selected=true])::before { background: var(--orca-accent) }
+.row:focus-visible { outline: none }
+.row:focus-visible::before { outline: 1px solid var(--orca-ring); outline-offset: -1px }
+#preview {
+  max-height: 46%;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--orca-border);
+  background: var(--orca-card);
+  color: var(--orca-card-foreground);
+}
+footer button { color: inherit }
+pre {
+  overflow-wrap: anywhere;
+  overflow: auto;
+  margin: 0;
+  padding: var(--gap) 10px 12px;
+  font-family: var(--editor-family, var(--orca-font-mono, monospace));
+  font-size: var(--editor-size, 1em);
+  font-weight: var(--editor-weight, inherit);
+  line-height: var(--editor-height, 1.5);
+  font-variant-ligatures: var(--editor-ligatures, normal);
+  white-space: var(--editor-wrap, pre-wrap);
+}
+#text[data-state] { font: inherit; white-space: normal }
+#note[data-state=error], #text[data-state=error] {
+  margin: var(--gap) var(--inset);
+  padding: var(--inset);
+  color: var(--orca-foreground);
+  background: var(--orca-background);
+  border-inline-start: 3px solid var(--orca-destructive);
+}
 </style>
 <template id="icons">${(['arrow', 'spacer', 'file', 'folder', 'folderOpen'] as const).map(svg).join('')}</template>
 <header><span id="bot"></span><select id="worktrees" aria-label="Worktree"></select><div class="actions" role="group" aria-label="File actions">${button('search', 'Filter loaded files')}${button('collapse', 'Collapse folders')}${button('settings', 'Settings')}${button('refresh', 'Refresh')}</div></header>
