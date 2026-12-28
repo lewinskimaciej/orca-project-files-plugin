@@ -1,7 +1,22 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { mkdtempSync, realpathSync, writeFileSync, symlinkSync, rmSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import * as main from './worker'
+import { directoryCache, register } from './worker'
+import type { OrcaWorkerApi } from 'orca/worker'
+import { scope, type Row } from './scope'
+const folder = 'folder:123'
+const home = { id: folder, bot: 'Writer', active: true, home: true }
+const bot = { folder, name: 'Writer', displayName: 'Writer', project: 'p' }
+function fixture(path: string) {
+  return {
+    default: (api: OrcaWorkerApi) =>
+      register(
+        api,
+        async () => [home, { id: 'work', path, bot: null }],
+        () => [bot],
+      ),
+  }
+}
 test('checks local project membership, rejects escapes and protects previews', async () => {
   const root = mkdtempSync(realpathSync(tmpdir()) + '/files-')
   try {
@@ -25,6 +40,12 @@ test('checks local project membership, rejects escapes and protects previews', a
     }
     const host = mockHost({
       results: {
+        'workspace.readContext': {
+          workspaceId: folder,
+          displayName: 'Writer',
+          branch: '',
+          terminals: [],
+        },
         'workspace.list': {
           workspaces: [
             local,
@@ -40,9 +61,9 @@ test('checks local project membership, rejects escapes and protects previews', a
         'editor.open': { opened: true },
       },
     })
-    const worker = await mountWorker(main, { host })
-    const target = { project: 'p', id: 'a', path: 'note.md' }
-    assert.equal((await worker.request('files.catalog')).trees.length, 1)
+    const worker = await mountWorker(fixture(path), { host })
+    const target = { folder, branch: 'main', project: 'p', id: 'a', path: 'note.md' }
+    assert.equal((await worker.request('files.view', { paths: [] }))?.options.length, 1)
     const files = await worker.request('files.list', { ...target, path: '' })
     assert.deepEqual(
       files.entries.map((e) => e.name),
@@ -135,6 +156,12 @@ test('local main uses committed tree objects, rejects links and never opens a sn
     writeFileSync(path + '/docs/a b.md', 'uncommitted')
     const host = mockHost({
       results: {
+        'workspace.readContext': {
+          workspaceId: folder,
+          displayName: 'Writer',
+          branch: '',
+          terminals: [],
+        },
         'workspace.list': {
           workspaces: [
             {
@@ -155,10 +182,10 @@ test('local main uses committed tree objects, rejects links and never opens a sn
         },
       },
     })
-    const worker = await mountWorker(main, { host })
-    const target = { project: 'p', id: 'draft' }
+    const worker = await mountWorker(fixture(path), { host })
+    const target = { folder, branch: 'feature/story', project: 'p', id: 'draft' }
     const snapshot = git('rev-parse', 'main')
-    assert.deepEqual(await worker.request('files.main', target), { commit: snapshot })
+    assert.equal((await worker.request('files.view', { paths: [] }))?.target.snapshot, snapshot)
     const pinned = { ...target, snapshot }
     assert.deepEqual((await worker.request('files.list', { ...pinned, path: '' })).entries, [
       { name: 'docs', dir: true },
@@ -177,9 +204,168 @@ test('local main uses committed tree objects, rejects links and never opens a sn
     await assert.rejects(worker.request('files.open', note))
     await assert.rejects(worker.request('files.list', { ...pinned, path: '../docs' }))
     await assert.rejects(worker.request('files.preview', { ...note, snapshot: 'f'.repeat(40) }))
+    git('add', 'docs/a b.md')
+    git(
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.invalid',
+      'commit',
+      '-m',
+      'Move main',
+    )
+    await assert.rejects(worker.request('files.preview', note))
+    const moved = await worker.request('files.view', { previous: note, paths: ['docs'] })
+    assert.equal(moved?.target.snapshot, git('rev-parse', 'main'))
+    assert.equal(moved?.dirs.length, 1)
     assert.deepEqual(host.callsOf('editor.open'), [])
     await worker.deactivate()
   } finally {
     rmSync(path, { recursive: true, force: true })
+  }
+})
+
+test('only the active bot’s checkouts, latest worker across projects, focused first', () => {
+  const rows: Row[] = [
+    home,
+    { id: 'base', path: '/base', bot: null },
+    { id: 'other', path: '/other', bot: 'Artist', status: 'working', time: 99 },
+    { id: 'one', path: '/one', bot: 'Writer', status: 'working', time: 2 },
+    { id: 'two', path: '/two', bot: 'Writer', status: 'working', time: 4 },
+    { id: 'orphan', path: '/orphan', bot: null },
+    { id: 'released', path: '/released', bot: 'Writer', released: true },
+  ]
+  const trees = rows.slice(1).map((r) => ({
+    name: r.id,
+    id: r.id,
+    root: r.path!,
+    project: r.id === 'two' ? 'q' : 'p',
+    primary: r.id === 'base',
+    branch: r.id === 'base' ? 'main' : r.id,
+  }))
+  const profiles = [{ ...bot, secondary: 'q' }]
+  const picked = scope(rows, profiles, trees, folder)!
+  assert.deepEqual(
+    picked.trees.map((t) => t.id),
+    ['base', 'one', 'two'],
+  )
+  assert.equal(picked.preferred, 'two')
+  assert.equal(scope(rows, profiles, trees, 'other'), null)
+  assert.equal(scope([...rows, { ...home, id: 'dupe' }], profiles, trees), null)
+  const focused = rows.map((r) => ({ ...r, active: r.id === 'one' }))
+  assert.equal(scope(focused, profiles, trees, 'one')?.preferred, 'one')
+  assert.equal(
+    scope(
+      rows.map((r) => ({ ...r, status: 'inactive' })),
+      profiles,
+      trees,
+    )?.preferred,
+    '',
+  )
+  assert.equal(scope([], profiles, trees), null)
+})
+test('warm listings reuse metadata, manual refresh bypasses cache, changes invalidate', () => {
+  const root = mkdtempSync(realpathSync(tmpdir()) + '/cache-')
+  try {
+    const list = directoryCache()
+    const target = { folder, id: 'a', branch: 'main', project: 'p', path: '' }
+    const cold = list(root, target)
+    assert.equal(list(root, target), cold)
+    assert(list(root, target, true) !== cold)
+    writeFileSync(root + '/added.md', 'text')
+    const added = list(root, target)
+    assert.deepEqual(added.entries, [{ name: 'added.md', dir: false }])
+    assert(list(root, { ...target, folder: 'folder:another' }) !== added)
+    rmSync(root + '/added.md')
+    assert.deepEqual(list(root, target).entries, [])
+    for (let i = 0; i < 49; i++) list(root, { ...target, id: String(i) })
+    assert(list(root, target) !== added)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('quiet refresh keeps an explicit checkout, rejects another bot, invalidates a deleted folder and a changed file', async () => {
+  const root = mkdtempSync(realpathSync(tmpdir()) + '/session-')
+  try {
+    const active = root + '/topic'
+    mkdirSync(active)
+    mkdirSync(active + '/docs')
+    writeFileSync(active + '/docs/note.md', 'before')
+    const base = {
+      name: 'Base',
+      id: 'base',
+      hostId: 'local',
+      kind: 'worktree',
+      projectId: 'p',
+      branch: 'main',
+      path: root,
+    }
+    const host = mockHost({
+      results: {
+        'workspace.readContext': {
+          workspaceId: folder,
+          displayName: 'Writer',
+          branch: '',
+          terminals: [],
+        },
+        'project.list': {
+          projects: [{ id: 'p', name: 'Notebook', kind: 'git', hostId: 'local', path: root }],
+          truncated: false,
+        },
+        'workspace.list': {
+          workspaces: [
+            base,
+            { ...base, id: 'topic', name: 'Topic', path: active, branch: 'topic' },
+          ],
+          truncated: false,
+        },
+      },
+    })
+    const rows: Row[] = [
+      home,
+      { bot: null, path: root, id: 'base' },
+      { bot: 'Writer', path: active, id: 'topic', status: 'working' },
+    ]
+    const worker = await mountWorker(
+      {
+        default: (api) =>
+          register(
+            api,
+            async () => rows,
+            () => [bot],
+          ),
+      },
+      { host },
+    )
+    const initial = await worker.request('files.view', { paths: [] })
+    assert.equal(initial?.key, 'topic')
+    const previous = initial!.target
+    const note = { ...previous, path: 'docs/note.md' }
+    const warm = await worker.request('files.view', { previous, paths: ['docs'] })
+    assert.equal(warm?.dirs.length, 2)
+    assert.equal(host.callsOf('workspace.list').length, 2)
+    assert.equal((await worker.request('files.preview', note)).text, 'before')
+    writeFileSync(active + '/docs/note.md', 'after')
+    assert.equal((await worker.request('files.preview', note)).text, 'after')
+    assert.equal(
+      (await worker.request('files.view', { previous, choice: 'base', paths: ['docs'] }))?.key,
+      'base',
+    )
+    rmSync(active + '/docs', { recursive: true })
+    assert.equal(
+      (await worker.request('files.view', { previous, paths: ['docs'] }))?.dirs.length,
+      1,
+    )
+    await assert.rejects(worker.request('files.open', note))
+    rows[2].bot = 'Artist'
+    await assert.rejects(worker.request('files.list', previous))
+    assert.equal(
+      (await worker.request('files.view', { previous, choice: 'topic', paths: [] }))?.key,
+      'base',
+    )
+    await worker.deactivate()
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })

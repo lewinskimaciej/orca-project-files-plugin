@@ -13,7 +13,8 @@ import { join, normalize } from 'node:path'
 import { homedir } from 'node:os'
 import { bindings } from './defaults'
 import { localMain, snapshotEntries, snapshotBlob } from './snapshot'
-import type { Catalog, Entry, Target } from './protocol'
+import { scope, isMain, localRows, type LocalTree, type Row } from './scope'
+import type { Entry, Target, Listing, View, Resume, Binding, Project } from './protocol'
 
 // A panel can supply IDs and relative names only. Re-resolve both IDs for every operation.
 function localRoot(path: string) {
@@ -80,24 +81,32 @@ function allowed(name: string) {
 function deny(): never {
   throw new Error('File or workspace unavailable. Refresh and try again.')
 }
-async function rootFor(orca: OrcaWorkerApi, target: Target, dir = false) {
-  const parts = target.path === '' && dir ? [] : target.path.split('/')
-  if (!parts.every(allowed)) deny()
-  const { trees } = await inventory(orca)
-  const matches = trees.filter((t) => t.id === target.id && t.project === target.project)
-  if (matches.length !== 1) deny()
-  const { root, primary, git } = matches[0]
-  if (realpathSync.native(root) !== root) deny()
+type Scope = NonNullable<ReturnType<typeof scope>>
+function checked(data: Scope | null, target: Target, dir = false) {
+  const tree = data?.trees.find(
+    (t) => t.id === target.id && t.project === target.project && t.branch === target.branch,
+  )
+  if (!tree || data?.bot.folder !== target.folder || realpathSync.native(tree.root) !== tree.root)
+    deny()
   if (
     target.snapshot !== undefined &&
-    (!primary || !git || typeof target.snapshot !== 'string' || target.snapshot !== localMain(root))
+    (!tree.primary ||
+      !tree.git ||
+      typeof target.snapshot !== 'string' ||
+      target.snapshot !== localMain(tree.root))
   )
     deny()
-  return { root, primary: primary && git, parts }
+  partsFor(target.path, dir)
+  return tree.root
 }
-async function resolve(orca: OrcaWorkerApi, target: Target, dir = false) {
+function partsFor(path: string, dir: boolean) {
+  const parts = dir && path === '' ? [] : path.split('/')
+  if (!parts.every(allowed)) deny()
+  return parts
+}
+function resolve(root: string, target: Target, dir = false) {
   if (target.snapshot !== undefined) deny()
-  const { root, parts } = await rootFor(orca, target, dir)
+  const parts = partsFor(target.path, dir)
   let file = root
   for (const part of parts) {
     file = join(file, part)
@@ -156,49 +165,172 @@ function listing(entries: Entry[]) {
   return { entries: entries.slice(0, 300), more: entries.length > 300 }
 }
 
-export default function activate(orca: OrcaWorkerApi) {
-  orca.panels.handle('files.main', async ({ id, project }) => {
-    const { root, primary } = await rootFor(orca, { id, project, path: '' }, true)
-    return { commit: primary ? localMain(root) : null }
-  })
-  orca.panels.handle('files.catalog', async (): Promise<Catalog> => {
-    const { projects, trees, truncated } = await inventory(orca)
-    return {
-      defaults: bindings(projects),
-      projects: projects.map(({ id, name }) => ({ id, name })),
-      trees: trees.map(({ root, ...tree }) => tree),
-      truncated,
+// No file contents. Revalidate each directory by identity and change times on every hit.
+export function directoryCache() {
+  const cache = new Map<string, { stamp: string; value: Listing }>()
+  return (root: string, target: Target, force = false) => {
+    const { snapshot, path } = target
+    const key = JSON.stringify([root, target.folder, target.id, target.branch, snapshot, path])
+    const live = snapshot ? null : resolve(root, target, true)
+    const stamp = live
+      ? [live.stat.dev, live.stat.ino, live.stat.mtimeMs, live.stat.ctimeMs].join(':')
+      : snapshot!
+    const old = cache.get(key)
+    cache.delete(key)
+    if (!force && old?.stamp === stamp) {
+      cache.set(key, old)
+      return old.value
     }
+    const rows = live
+      ? readdirSync(live.file, { withFileTypes: true })
+          .filter((e) => e.isDirectory() || e.isFile())
+          .map((e) => ({ name: e.name, dir: e.isDirectory() }))
+      : snapshotEntries(root, snapshot!, path).map(({ name, dir }) => ({ name, dir }))
+    if (live) {
+      const after = lstatSync(live.file)
+      if (
+        realpathSync.native(live.file) !== live.file ||
+        after.ino !== live.stat.ino ||
+        after.dev !== live.stat.dev
+      )
+        deny()
+    }
+    const value = listing(rows.filter((e) => allowed(e.name)))
+    if (cache.size >= 48) cache.delete(cache.keys().next().value!)
+    cache.set(key, { stamp, value })
+    return value
+  }
+}
+
+function options(data: Scope, projects: Project[]) {
+  const { bot, trees } = data
+  const result: { key: string; label: string; tree: LocalTree; snapshot?: string }[] = []
+  for (const project of [bot.project, bot.secondary]) {
+    if (!project) continue
+    const group = trees.filter((t) => t.project === project)
+    const projectName = projects.find((p) => p.id === project)?.name ?? ''
+    const prefix = bot.secondary ? projectName + ' / ' : ''
+    const primary = group.find((t) => t.primary && t.git)
+    if (primary && !group.some(isMain) && realpathSync.native(primary.root) === primary.root) {
+      const commit = localMain(primary.root)
+      if (commit)
+        result.push({
+          key: 'main:' + project,
+          label: (prefix || projectName + ' · ') + 'main · read only · ' + commit.slice(0, 8),
+          tree: primary,
+          snapshot: commit,
+        })
+    }
+    for (const tree of group) {
+      const branch = tree.branch?.replace(/^refs\/heads\//, '') || 'Detached HEAD'
+      result.push({
+        key: tree.id,
+        label: [...new Set([projectName, tree.name, branch].filter(Boolean))].join(' · '),
+        tree,
+      })
+    }
+  }
+  return result
+}
+function view(
+  data: Scope,
+  projects: Project[],
+  input: Resume,
+  list: ReturnType<typeof directoryCache>,
+): View | null {
+  const choices = options(data, projects)
+  const sameBot = input.previous?.folder === data.bot.folder
+  const current =
+    (sameBot && choices.find((o) => o.key === input.choice)) ||
+    choices.find((o) => o.key === data.preferred) ||
+    choices.find((o) => o.tree.project === data.bot.project && (o.snapshot || isMain(o.tree))) ||
+    choices.find((o) => o.tree.project === data.bot.project && o.tree.primary)
+  if (!current) return null
+  const { tree, snapshot, key } = current
+  const target: Target = {
+    folder: data.bot.folder,
+    project: tree.project,
+    id: tree.id,
+    branch: tree.branch,
+    path: '',
+    ...(snapshot ? { snapshot } : {}),
+  }
+  const root = checked(data, target, true)
+  const previous = input.previous
+  const resume =
+    sameBot &&
+    previous?.id === target.id &&
+    previous.branch === target.branch &&
+    previous.snapshot === snapshot
+  const dirs: View['dirs'] = []
+  let more = false,
+    size = 0
+  const paths = resume
+    ? [...new Set(input.paths.filter(Boolean))].slice(0, 24).sort((a, b) => a.length - b.length)
+    : []
+  for (const path of ['', ...paths]) {
+    if (path) {
+      const slash = path.lastIndexOf('/')
+      const parent = dirs.find(([dir]) => dir === path.slice(0, Math.max(0, slash)))
+      if (!parent?.[1].some((e) => e.dir && e.name === path.slice(slash + 1))) continue
+    }
+    const listing = list(root, { ...target, path }, input.force)
+    size += Buffer.byteLength(JSON.stringify(listing.entries))
+    if (size > 190000) {
+      more = true
+      break
+    }
+    dirs.push([path, listing.entries])
+    more ||= listing.more
+  }
+  return {
+    bot: data.bot.name,
+    options: choices.map(({ key, label }) => ({ key, label })),
+    key,
+    target,
+    dirs,
+    more,
+  }
+}
+
+export function register(
+  orca: OrcaWorkerApi,
+  rows: () => Promise<Row[]>,
+  defaults: (projects: Project[]) => Binding[],
+) {
+  const list = directoryCache()
+  async function inspect() {
+    const [all, metadata, ctx] = await Promise.all([
+      inventory(orca),
+      rows(),
+      orca.host.call('workspace.readContext'),
+    ])
+    const data = scope(metadata, defaults(all.projects), all.trees, ctx?.workspaceId)
+    return { data, projects: all.projects }
+  }
+  orca.panels.handle('files.view', async (input) => {
+    const { data, projects } = await inspect()
+    return data ? view(data, projects, input, list) : null
   })
   orca.panels.handle('files.list', async (target) => {
-    if (target.snapshot !== undefined) {
-      const { root } = await rootFor(orca, target, true)
-      return listing(
-        snapshotEntries(root, target.snapshot, target.path)
-          .filter((e) => allowed(e.name))
-          .map(({ name, dir }) => ({ name, dir })),
-      )
-    }
-    const { file, stat } = await resolve(orca, target, true)
-    const entries = readdirSync(file, { withFileTypes: true })
-      .filter((e) => allowed(e.name) && (e.isDirectory() || e.isFile()))
-      .map((e) => ({ name: e.name, dir: e.isDirectory() }))
-
-    const after = lstatSync(file)
-    if (realpathSync.native(file) !== file || after.ino !== stat.ino || after.dev !== stat.dev)
-      deny()
-    return listing(entries)
+    const root = checked((await inspect()).data, target, true)
+    return list(root, target)
   })
   orca.panels.handle('files.preview', async (target) => {
     if (!previewable(target.path)) return { text: null }
-    if (target.snapshot !== undefined) {
-      const { root } = await rootFor(orca, target)
-      return { text: safeText(snapshotBlob(root, target.snapshot, target.path, limit)) }
+    const root = checked((await inspect()).data, target)
+    return {
+      text: target.snapshot
+        ? safeText(snapshotBlob(root, target.snapshot, target.path, limit))
+        : preview(resolve(root, target)),
     }
-    return { text: preview(await resolve(orca, target)) }
   })
   orca.panels.handle('files.open', async (target) => {
-    await resolve(orca, target)
+    const root = checked((await inspect()).data, target)
+    resolve(root, target)
     return orca.host.call('editor.open', { workspaceId: target.id, path: target.path })
   })
+}
+export default function activate(orca: OrcaWorkerApi) {
+  register(orca, localRows, bindings)
 }

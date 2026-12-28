@@ -1,16 +1,14 @@
 # Project files
 
-Browse a local project from Orca’s right sidebar while you chat. Expand a folder to load it. Select a file and choose **Preview** to read it in the sidebar, or **Open in editor** to ask Orca to open a tab. The plugin never calls `workspace.open`.
+Open **Project files** in the right sidebar of an Orca bot chat. Click a file to preview it in the sidebar. Use **Open in editor** for an editor tab. The plugin never opens a workspace.
 
-## Use it in a bot chat
+## Choose a checkout
 
-On Orca desktop 1.4.324 or later for macOS, open **Project files** (folder icon) in the right sidebar. If the panel is hard to find after a local install, run `orca plugin open local.project-files --panel project-files --json`.
+The picker shows the current bot’s checkouts and its mapped project roots and main branches. A bot with two projects sees both in one list. Shared projects exclude other bots’ worker checkouts.
 
-- A known bot opens its default project. Click a bot’s name to switch in one step. If a bot has a second project, use **Project** to switch temporarily. The gear lets you browse other local projects.
-- **Branch / worktree** shows the checkout name and branch. A checked-out `main` comes first as the default. If no checkout has `main`, the panel tries a **read-only snapshot** of the local branch and shows its commit ID. A snapshot contains committed files only. It can’t open an editor tab. If neither source exists, the panel uses the primary checkout or the only available worktree.
-- Expand folders as needed. Filter by path in loaded folders. Select a file and click **Preview**, or press Enter on the file. **Refresh** reloads the checkout list and tree, clears the selection and checks for a newer snapshot.
+The panel prefers a focused checkout, then the bot’s most recently active working or waiting checkout. When idle it shows the primary project’s checked-out `main`, a read-only snapshot of local `main`, or the primary checkout. A manual choice lasts while the panel stays in that context and the checkout remains available. Snapshots show the commit ID and contain committed files only. If ownership is unclear, the panel shows no files.
 
-Orca exposes the focused workspace rather than a dedicated active-bot event. The panel first checks the bot folder ID, then the local workspace ID, then an exact display name. If Orca reports the same context for two chats, click the correct bot. The plugin can’t force a sidebar into a view that hides it.
+Use **Settings** beside **Refresh** to follow the active worktree again or hide dotfiles. Expand folders on demand. Search filters loaded paths. **Refresh** bypasses the directory cache, checks the active bot and branch again, and keeps valid selections. Orca usually keeps the panel alive while hidden, so returning preserves the filter, scroll and expansion. Orca may discard the frame under memory pressure, after inactivity or during an update. A discarded frame starts fresh.
 
 ## Install from a local folder
 
@@ -25,17 +23,17 @@ Only run the approval command Orca returns if you trust this version and its per
 
 ## Local defaults
 
-Optional mappings live outside the plugin in `~/.config/orca-project-files/bots.json`. This file must belong to your account, with mode `0600`. It contains a JSON array. Each row has a bot `name`, `displayName`, `folder` (the `folder:…` worktree ID), `ids` (project and repository IDs for one project) and optional `secondary` IDs for a second project. Only unique matches in Orca’s local project list qualify. Paths in this file cannot grant access.
+Local mappings live outside the plugin in `~/.config/orca-project-files/bots.json`. This file must belong to your account, with mode `0600`. It contains a JSON array. Each row has a bot `name`, `displayName`, `folder` (the `folder:…` worktree ID), `ids` (project and repository IDs for one project) and optional `secondary` IDs for a second project. Only unique matches in Orca’s local project list qualify. Paths in this file cannot grant access.
 
-Without a mapping, choose **Manual project** or **Add bot…** to save a name and a project in Orca’s plugin state. Changing the project for a manually saved bot updates its mapping. **Forget bot** removes it.
+A mapping must match a unique local bot home. The plugin has no global project picker.
 
 ## Access and limits
 
 - **trusted-worker** runs Node.js with your account’s access. Orca’s grants do not sandbox its file access.
-- **workspace:read** gives access to project and workspace metadata, including terminal metadata and change events. The plugin uses project and workspace lists and focus events. It does not read chat history or run the Orca CLI.
+- **workspace:read** gives access to project and workspace metadata, including terminal metadata and change events. The plugin cross-checks the focused workspace with the installed Orca CLI’s local `worktree ps` metadata. A fixed pipeline uses macOS `/usr/bin/jq` to discard agent and conversation fields before the worker receives the result. The plugin never logs or saves the CLI response. It needs Orca in `/Applications` and macOS with system jq.
 - **workspace:write** includes workspace changes, terminal focus and built-in commands. The plugin uses only `editor.open` on an explicit button press. Orca controls where that tab appears.
 - Only uniquely identified local workspaces with a matching local project and canonical absolute paths are eligible. Remote and unknown hosts, symlinks, hard-linked files and common credential paths are blocked. The worker rechecks membership and path components on every request. Use trusted checkouts. A concurrent filesystem change can still race Orca opening a file.
-- The tree shows up to 300 entries per folder, directories first. Preview accepts selected UTF-8 source and text formats up to 16 KiB. It screens names and content for common secrets. Screening can miss sensitive data or hide harmless files. Preview only files you trust.
+- The panel shows up to 24 expanded folders and 300 entries per folder. An in-memory cache holds up to 48 directory listings. It checks directory identity and timestamps or a snapshot commit on reuse. File contents stay out of the cache and off disk. Preview accepts selected UTF-8 source and text formats up to 16 KiB. It screens names and content for common secrets. Screening can miss sensitive data or hide harmless files. Preview only files you trust.
 - For a snapshot, the worker invokes `/usr/bin/git` directly to read the selected primary repository’s local `main` ref, trees and blobs. It disables lazy fetches and transport protocols. A regular local `.git` directory and Git with `--no-lazy-fetch` support are required. If the ref moves, refresh before continuing.
 - No network calls, terminal control, checkout changes, file edits or background indexing.
 
@@ -54,4 +52,4 @@ orca plugin check . --json
 orca plugin inspect . --json
 ```
 
-Tests use synthetic bots and disposable files. Check scenarios use the bundled sample folder. With Orca hidden or minimized, run `orca plugin shot . --scenario project --json` or replace `project` with `manual`.
+Tests use synthetic bots and disposable files. Orca’s HTML frame uses its theme variables and the Files pane’s row measurements. The private Files widget, custom file icon packs and bundled fonts are unavailable to HTML panels. Orca’s check command validates this plugin but does not render an HTML scenario.

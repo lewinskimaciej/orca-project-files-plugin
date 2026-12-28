@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "project-files",
   "name": "Project files",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Browse local worktrees and preview project files from the right sidebar.",
   "engines": {
     "orca": ">=1.4.324"
@@ -16,8 +16,9 @@
         "id": "project-files",
         "title": "Project files",
         "icon": "folder",
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "src/panel.ts",
+        "ui": "html",
+        "whenHidden": "keep"
       }
     ]
   },
