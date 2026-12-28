@@ -1,0 +1,33 @@
+{
+  "manifestVersion": 2,
+  "id": "project-files",
+  "name": "Project files",
+  "version": "0.1.0",
+  "description": "Browse local worktrees and preview project files from the right sidebar.",
+  "engines": {
+    "orca": ">=1.4.324"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "project-files",
+        "title": "Project files",
+        "icon": "folder",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    }
+  ],
+  "repository": "https://github.com/lewinskimaciej/orca-project-files-plugin"
+}
